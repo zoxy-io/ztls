@@ -297,6 +297,21 @@ ch_expected: usize = 0,
 /// Verify data is at most 48 bytes (SHA-384 output length) plus the 4-byte
 /// handshake header, so a small fixed buffer is sufficient. RFC 8446 §5.1.
 fin_frag: FinishedFragmentBuffer = .empty,
+/// The largest `fin_frag.len` this handshake has held, and so the range
+/// `deinit` must wipe.
+///
+/// `fin_frag` reserves a full `max_plaintext_len` against a client flight
+/// carrying a certificate chain, but the common handshake buffers nothing
+/// here at all. Wiping the whole capacity regardless measured ~8% of
+/// server handshake CPU (zoxy §9 profile) — almost all of it erasing
+/// bytes that never held anything.
+///
+/// Tracked here rather than inside `ArrayBuffer` on purpose: a
+/// high-water mark maintained on every `append` would tax every buffer
+/// in the library, including ones on the record path, to benefit this
+/// one. Measured, that generic version cost ~11% throughput — more than
+/// the wipe it saved.
+fin_frag_high: FinishedFragmentBuffer.Index = 0,
 
 /// Fixed-size buffer for reassembling fragmented post-handshake KeyUpdate
 /// messages across encrypted records. KeyUpdate is always a 4-byte handshake
@@ -344,7 +359,12 @@ pub fn deinit(self: *ServerHandshake) void {
         .wait_ch => {},
     }
     self.keypairs.secureZero();
-    self.fin_frag.secureZero();
+    // Only what this buffer actually held (see `fin_frag_high`) — the
+    // untouched tail of its 16 KiB capacity never carried a secret.
+    assert(self.fin_frag_high <= FinishedFragmentBuffer.capacity);
+    std.crypto.secureZero(u8, self.fin_frag.buffer[0..self.fin_frag_high]);
+    self.fin_frag.clear();
+    self.fin_frag_high = 0;
     self.ku_frag.secureZero();
     self.client_leaf_pub_key.secureZero();
     self.* = undefined;
@@ -1716,6 +1736,12 @@ fn handleWaitClientFinished(self: *ServerHandshake, record: []u8) HandleError!Ev
                 self.fin_frag.clear();
                 return error.UnexpectedMessage;
             };
+            // The teardown wipe range (see `fin_frag_high`). `clear`
+            // abandons bytes without erasing them, so `len` at deinit
+            // does not describe everything this buffer has held.
+            if (self.fin_frag.len > self.fin_frag_high) {
+                self.fin_frag_high = self.fin_frag.len;
+            }
 
             const fragment = self.fin_frag.constSlice();
             if (fragment.len < handshake_header_len) break :blk .none;
