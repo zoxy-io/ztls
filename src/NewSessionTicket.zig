@@ -1,9 +1,10 @@
-//! TLS 1.3 NewSessionTicket parsing.
+//! TLS 1.3 NewSessionTicket, both directions.
 //!
-//! ztls does not implement PSK resumption yet, but post-handshake tickets are
-//! still handshake messages on the encrypted stream. Parse enough structure to
-//! reject malformed tickets instead of accepting arbitrary bytes.
-//! RFC 8446 §4.6.1.
+//! A client parses these to learn the tickets it may later present; the
+//! parser exists to reject malformed ones rather than accept arbitrary
+//! bytes. A server encodes them to hand out resumption identities that
+//! `ServerHandshake.Config.psk_lookup` will be asked about on the way
+//! back in. RFC 8446 §4.6.1.
 const std = @import("std");
 const testing = std.testing;
 const fuzz_compat = @import("fuzz_compat.zig");
@@ -29,6 +30,53 @@ pub const ParseError = error{
     InvalidExtensionLength,
     DuplicateExtension,
 };
+
+pub const EncodeError = error{
+    BufferTooShort,
+    EmptyTicket,
+    TicketNonceTooLong,
+};
+
+/// Wire size of the message `encode` would write, header included.
+pub fn encodedLen(nonce_len: usize, ticket_len: usize) usize {
+    // header + lifetime + age_add + nonce length byte + nonce + ticket
+    // length u16 + ticket + an empty extensions vector.
+    return 4 + 4 + 4 + 1 + nonce_len + 2 + ticket_len + 2;
+}
+
+/// Encode a complete NewSessionTicket, header included.
+///
+/// No extensions are written. `early_data` is the only one defined for
+/// this message, and offering it advertises 0-RTT — a separate decision
+/// from resumption, with its own replay analysis (RFC 8446 §8). A server
+/// that wants resumption without 0-RTT wants exactly this message.
+pub fn encode(
+    out: []u8,
+    ticket_lifetime: u32,
+    ticket_age_add: u32,
+    ticket_nonce: []const u8,
+    ticket: []const u8,
+) EncodeError![]const u8 {
+    // Both bounds are the wire format's own: the nonce is
+    // `opaque<0..255>` and the ticket `opaque<1..2^16-1>`, so an empty
+    // ticket has no representation and a caller passing one has a bug.
+    if (ticket.len == 0) return error.EmptyTicket;
+    if (ticket_nonce.len > 255) return error.TicketNonceTooLong;
+    const len = encodedLen(ticket_nonce.len, ticket.len);
+    if (out.len < len) return error.BufferTooShort;
+
+    var w: wire.Writer = .init(out);
+    w.append(handshake.Type, .new_session_ticket);
+    w.append(u24, @intCast(len - 4));
+    w.append(u32, ticket_lifetime);
+    w.append(u32, ticket_age_add);
+    w.append(u8, @intCast(ticket_nonce.len));
+    w.appendSlice(ticket_nonce);
+    w.append(u16, @intCast(ticket.len));
+    w.appendSlice(ticket);
+    w.append(u16, 0);
+    return w.written();
+}
 
 /// Parse a complete NewSessionTicket handshake message including its 4-byte
 /// Handshake header. Returned slices borrow `msg` and are for inspection only;
@@ -218,4 +266,34 @@ fn fuzzParse(_: void, input: []const u8) anyerror!void {
 
 test "fuzz: parse handles arbitrary input" {
     try fuzz_compat.fuzzBytes(fuzzParse, {}, .{});
+}
+
+// RFC 8446 §4.6.1 — what `encode` writes, `parse` must read back.
+test "encode: round-trips through parse" {
+    var buf: [128]u8 = undefined;
+    const msg = try encode(&buf, 3600, 0x12345678, &.{ 0xaa, 0xbb }, &.{ 0xcc, 0xdd, 0xee });
+
+    const parsed = try parse(msg);
+    try testing.expectEqual(@as(u32, 3600), parsed.ticket_lifetime);
+    try testing.expectEqual(@as(u32, 0x12345678), parsed.ticket_age_add);
+    try testing.expectEqualSlices(u8, &.{ 0xaa, 0xbb }, parsed.ticket_nonce);
+    try testing.expectEqualSlices(u8, &.{ 0xcc, 0xdd, 0xee }, parsed.ticket);
+    // No extensions written, so no 0-RTT is advertised.
+    try testing.expectEqual(@as(?u32, null), parsed.max_early_data_size);
+}
+
+test "encode: an empty ticket has no wire representation" {
+    var buf: [64]u8 = undefined;
+    try testing.expectError(error.EmptyTicket, encode(&buf, 60, 0, &.{}, &.{}));
+}
+
+test "encode: reports a short buffer rather than truncating" {
+    var buf: [8]u8 = undefined;
+    try testing.expectError(error.BufferTooShort, encode(&buf, 60, 0, &.{}, &.{0x01}));
+}
+
+test "encodedLen: matches what encode writes" {
+    var buf: [128]u8 = undefined;
+    const msg = try encode(&buf, 60, 0, &.{ 1, 2, 3 }, &.{ 4, 5, 6, 7 });
+    try testing.expectEqual(encodedLen(3, 4), msg.len);
 }

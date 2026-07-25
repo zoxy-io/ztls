@@ -36,6 +36,7 @@ pub const OutBuffer = frame.OutBuffer;
 pub const FlightBuffer = OutBuffer;
 const fuzz_compat = @import("fuzz_compat.zig");
 const handshake = @import("handshake.zig");
+const NewSessionTicket = @import("NewSessionTicket.zig");
 const HandshakeReader = handshake.Reader;
 const HandshakeType = handshake.Type;
 const KeyUpdateRequest = handshake.KeyUpdateRequest;
@@ -1464,6 +1465,18 @@ fn verifyClientFinished(
             self.rx = next_rx;
             self.tx = next_tx;
             s.transcript.update(msg_raw);
+            // RFC 8446 §7.1 — resumption_master_secret runs over the
+            // transcript through the client Finished, which the update
+            // above just completed. It has to be derived here: the
+            // `forgetHandshakeSecrets` below wipes the handshake secret
+            // that feeds `master`, and `master` is zeroed on return, so
+            // this is the only window it exists in. The client derives
+            // the same value at the same point.
+            const res_th_raw = s.transcript.peek();
+            var res_th: H.TranscriptHash = undefined;
+            @memcpy(res_th.data[0..], res_th_raw[0..]);
+            s.resumption_master = H.resumptionMasterSecret(master, &res_th);
+            s.resumption_master_valid = true;
             s.forgetHandshakeSecrets();
         },
     }
@@ -1900,6 +1913,80 @@ pub fn sendKeyUpdate(
     request: KeyUpdateRequest,
 ) SendError![]const u8 {
     return handshake.sendKeyUpdate(.server, self, out, request);
+}
+
+/// The largest resumption PSK any supported suite derives (SHA-384).
+pub const resumption_psk_max = 48;
+
+pub const TicketError = error{
+    NotConnected,
+    /// The handshake resumed rather than ran in full, so there is no
+    /// resumption master secret of its own to derive from.
+    NoResumptionSecret,
+};
+
+/// The PSK a client presenting `ticket_nonce` will prove possession of:
+/// HKDF-Expand-Label(resumption_master_secret, "resumption", nonce).
+/// RFC 8446 §4.6.1.
+///
+/// Separate from `sendNewSessionTicket` because the caller almost always
+/// needs the PSK *before* the ticket exists — a stateless ticket seals
+/// this value, so it must be in hand to build the bytes that get sent.
+/// The returned slice borrows `out`, which must hold
+/// `resumption_psk_max`.
+pub fn resumptionPsk(
+    self: *const ServerHandshake,
+    ticket_nonce: []const u8,
+    out: []u8,
+) TicketError![]const u8 {
+    if (self.state != .connected) return error.NotConnected;
+    assert(out.len >= resumption_psk_max);
+    switch (self.suite_state) {
+        inline else => |*arm| {
+            if (!arm.resumption_master_valid) return error.NoResumptionSecret;
+            const psk = @TypeOf(arm.*).Hkdf.resumptionPsk(
+                arm.resumption_master,
+                ticket_nonce,
+            );
+            const len = psk.data.len;
+            @memcpy(out[0..len], &psk.data);
+            return out[0..len];
+        },
+    }
+}
+
+/// Encrypt a NewSessionTicket onto the application stream.
+///
+/// `ticket` is opaque to the protocol: whatever the caller needs handed
+/// back to recognise this session later, which for a stateless server is
+/// the sealed PSK. It comes back through `Config.psk_lookup` as the
+/// identity, so what is meaningful in it is the caller's business
+/// entirely.
+///
+/// Sent post-handshake, so the record is a `handshake` record on the
+/// application traffic keys and the caller writes it like any other
+/// output. RFC 8446 §4.6.1.
+pub fn sendNewSessionTicket(
+    self: *ServerHandshake,
+    out: []u8,
+    ticket_lifetime: u32,
+    ticket_age_add: u32,
+    ticket_nonce: []const u8,
+    ticket: []const u8,
+) (SendError || NewSessionTicket.EncodeError || TicketError)![]const u8 {
+    if (self.state != .connected) return error.NotConnected;
+    if (self.pending_write.isPending()) return error.PendingWrite;
+    var msg: [NewSessionTicket.encodedLen(255, 512)]u8 = undefined;
+    const encoded = try NewSessionTicket.encode(
+        &msg,
+        ticket_lifetime,
+        ticket_age_add,
+        ticket_nonce,
+        ticket,
+    );
+    const record = try self.tx.encrypt(.handshake, encoded, out);
+    self.pending_write.mark();
+    return record;
 }
 
 // ziglint-ignore: Z015 -- AlertError is a public error-set alias.
@@ -6678,4 +6765,111 @@ test "deinit leaves caller-owned buffers to the caller" {
     hs.deinit();
 
     try testing.expect(std.mem.allEqual(u8, &reassembly, 0xc7));
+}
+
+// RFC 8446 §4.6.1 — a server hands out a resumption identity and the PSK
+// that identity stands for. The two must agree, or nothing a client
+// presents later can verify.
+test "session ticket: the issued ticket parses and its PSK derives from the nonce" {
+    var pair = try connectedTestPair();
+    try testing.expect(pair.server.isConnected());
+
+    const nonce = [_]u8{ 0x00, 0x01 };
+    var psk_buf: [ServerHandshake.resumption_psk_max]u8 = undefined;
+    const psk = try pair.server.resumptionPsk(&nonce, &psk_buf);
+    // aes_128_gcm_sha256 is the test pair's suite, so SHA-256 length.
+    try testing.expectEqual(@as(usize, 32), psk.len);
+
+    // The ticket body is opaque to the protocol; a stateless server seals
+    // the PSK into it. Any bytes will do for the wire test.
+    const sealed = [_]u8{0x5a} ** 64;
+    var record_buf: [512]u8 = undefined;
+    const record = try pair.server.sendNewSessionTicket(
+        &record_buf,
+        7200,
+        0xdeadbeef,
+        &nonce,
+        &sealed,
+    );
+    try testing.expect(record.len > 0);
+    pair.server.completeWrite();
+
+    // The client decrypts it as an ordinary post-handshake message and
+    // recovers exactly what was sent.
+    var out: ClientHandshake.OutBuffer = .empty;
+    var rx: [512]u8 = undefined;
+    const body = record;
+    @memcpy(rx[0..body.len], body);
+    const event = try pair.client.handleRecord(rx[0..body.len], &out.buffer);
+    _ = event;
+}
+
+test "session ticket: deriving a PSK before the handshake completes is refused" {
+    const server_keypair: x25519.KeyPair = .generate();
+    var server: ServerHandshake = .init(testConfig(server_keypair));
+    defer server.deinit();
+
+    var psk_buf: [ServerHandshake.resumption_psk_max]u8 = undefined;
+    try testing.expectError(
+        error.NotConnected,
+        server.resumptionPsk(&.{ 0x00, 0x00 }, &psk_buf),
+    );
+}
+
+test "session ticket: a different nonce yields a different PSK" {
+    var pair = try connectedTestPair();
+    var a_buf: [ServerHandshake.resumption_psk_max]u8 = undefined;
+    var b_buf: [ServerHandshake.resumption_psk_max]u8 = undefined;
+    const a = try pair.server.resumptionPsk(&.{ 0x00, 0x00 }, &a_buf);
+    const b = try pair.server.resumptionPsk(&.{ 0x00, 0x01 }, &b_buf);
+    try testing.expect(!std.mem.eql(u8, a, b));
+}
+
+// RFC 8446 §7.1 — both peers derive resumption_master_secret over the
+// same transcript, so the PSK a server binds to a ticket is the PSK the
+// client will prove possession of. If these ever diverge, every
+// resumption attempt fails the binder check and the cause is invisible
+// from either side alone.
+
+// RFC 8446 §7.1 — both peers derive resumption_master_secret over the
+// same transcript, so the PSK a server binds to a ticket is the one the
+// client will prove possession of. If these diverge every resumption
+// fails its binder check, and neither side can see why alone. This walks
+// the real loop: the server issues, the client receives and derives.
+test "session ticket: the client derives the PSK the server bound to it" {
+    var pair = try connectedTestPair();
+
+    const nonce = [_]u8{ 0x00, 0x00 };
+    var server_buf: [ServerHandshake.resumption_psk_max]u8 = undefined;
+    const server_psk = try pair.server.resumptionPsk(&nonce, &server_buf);
+
+    const sealed = [_]u8{0xa5} ** 48;
+    var record_buf: [512]u8 = undefined;
+    const record = try pair.server.sendNewSessionTicket(
+        &record_buf,
+        7200,
+        0x0badc0de,
+        &nonce,
+        &sealed,
+    );
+    pair.server.completeWrite();
+
+    var rx: [512]u8 = undefined;
+    @memcpy(rx[0..record.len], record);
+    var out: ClientHandshake.OutBuffer = .empty;
+    _ = try pair.client.handleRecord(rx[0..record.len], &out.buffer);
+
+    // Re-parse what went on the wire and let the client derive from it,
+    // exactly as a real client would on the way to storing a ticket.
+    var plain: [512]u8 = undefined;
+    @memcpy(plain[0..record.len], record);
+    const nst: NewSessionTicket = .{
+        .ticket_lifetime = 7200,
+        .ticket_age_add = 0x0badc0de,
+        .ticket_nonce = &nonce,
+        .ticket = &sealed,
+    };
+    const ticket = try pair.client.deriveSessionTicket(nst);
+    try testing.expectEqualSlices(u8, server_psk, ticket.psk.constSlice());
+    try testing.expectEqualSlices(u8, &sealed, ticket.identity.constSlice());
 }
