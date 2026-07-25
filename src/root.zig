@@ -20,6 +20,7 @@ pub const kex = @import("kex.zig");
 pub const ktls = @import("ktls.zig");
 const memx = @import("memx.zig");
 pub const Array = memx.Array;
+pub const mem_hooks = @import("crypto/mem_hooks.zig");
 pub const mlkem = @import("mlkem.zig");
 pub const Outbox = @import("Outbox.zig");
 pub const p256 = @import("p256.zig");
