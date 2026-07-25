@@ -28,6 +28,7 @@ pub const openssl = @cImport({
     if (!is_boringssl_family) @cInclude("openssl/core_names.h");
     @cInclude("openssl/bio.h");
     @cInclude("openssl/bn.h");
+    if (!is_boringssl_family) @cInclude("openssl/crypto.h");
     @cInclude("openssl/ec.h");
     @cInclude("openssl/err.h");
     @cInclude("openssl/evp.h");

@@ -880,6 +880,16 @@ each passing the same correctness and interop gates.
   random nonce. Proven by the RFC 6979 §A.2.5 vector under OpenSSL and the
   rejection-contract assertion under AWS-LC (`src/signature.zig` tests);
   `backend.sign.supportsDeterministicNonce()` exposes the capability.
+- `src/crypto/mem_hooks.zig` exposes `setMemFunctions` — a thin wrap of
+  `CRYPTO_set_mem_functions` — so an embedder can route libcrypto's
+  internal malloc/realloc/free into memory it owns (a fixed startup
+  arena) and keep a zero-allocation-after-startup promise, without
+  declaring any C symbol itself. Returns false when not installed
+  (BoringSSL family has no such API — `mem_hooks.supported` is false; or
+  libcrypto refused because something already allocated), the one signal
+  the embedder fails startup on. The too-late-swap refusal is proven by a
+  test; the successful-swap path needs a fresh process and is the
+  embedder's to gate.
 - `src/certificate.zig` routes CertificateVerify public-key construction and
   signature verification through `src/crypto/backend.zig`; certificate parsing,
   chain signature verification, and path policy remain ztls/std-derived code.
