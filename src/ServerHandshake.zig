@@ -6653,3 +6653,4 @@ test "deinit leaves caller-owned buffers to the caller" {
 
     try testing.expect(std.mem.allEqual(u8, &reassembly, 0xc7));
 }
+

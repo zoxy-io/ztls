@@ -83,8 +83,22 @@ fn ArrayBufferAligned(
 
         buffer: [capacity]T align(alignment.toByteUnits()),
         len: Index,
+        /// The highest `len` this buffer has ever held, so `secureZero`
+        /// wipes what was written rather than the whole capacity.
+        ///
+        /// `len` alone would be wrong: `clear` abandons bytes without
+        /// erasing them, so a short message following a longer one
+        /// leaves the longer one's tail live past `len`. The capacity is
+        /// merely wasteful — but on the handshake path, expensively so: a
+        /// `FinishedFragmentBuffer` reserves a full 16 KiB for the rare
+        /// fragmented Finished, and wiping all of it on every teardown
+        /// measured ~8% of handshake CPU (zoxy §9 profile).
+        ///
+        /// Every write goes through `append*`, which grows `len`, so
+        /// tracking growth here covers all of them.
+        dirty: Index,
 
-        pub const empty: Self = .{ .buffer = undefined, .len = 0 };
+        pub const empty: Self = .{ .buffer = undefined, .len = 0, .dirty = 0 };
 
         pub fn constSlice(self: *const Self) []align(alignment.toByteUnits()) const T {
             return self.buffer[0..self.len];
@@ -115,6 +129,7 @@ fn ArrayBufferAligned(
         pub fn appendAssumeCapacity(self: *Self, item: T) void {
             self.buffer[self.len] = item;
             self.len += 1;
+            self.markDirty();
         }
 
         pub fn appendSlice(self: *Self, items: []const T) error{NoSpaceLeft}!void {
@@ -126,6 +141,12 @@ fn ArrayBufferAligned(
             assert(items.len <= self.remainingCapacity());
             @memcpy(self.unusedCapacitySlice()[0..items.len], items);
             self.len += @intCast(items.len);
+            self.markDirty();
+        }
+
+        /// Widen the wipe range to cover the bytes just written.
+        fn markDirty(self: *Self) void {
+            if (self.len > self.dirty) self.dirty = self.len;
         }
 
         /// Return the element at index `i` of the slice.
@@ -141,6 +162,9 @@ fn ArrayBufferAligned(
         pub fn resize(self: *Self, len: Index) void {
             assert(len <= self.buffer.len);
             self.len = len;
+            // Growing by resize exposes bytes a caller may write through
+            // `slice()`, so they join the wipe range too.
+            self.markDirty();
         }
 
         pub fn clear(self: *Self) void {
@@ -148,17 +172,24 @@ fn ArrayBufferAligned(
         }
 
         pub fn secureZero(self: *Self) void {
+            // Only the bytes this buffer has ever held (see `dirty`) —
+            // the untouched tail of a large fixed capacity never held a
+            // secret, so wiping it buys nothing and costs real time.
+            assert(self.dirty <= capacity);
+            assert(self.len <= self.dirty);
+            const written = self.buffer[0..self.dirty];
             // `std.crypto.secureZero`'s volatile store is only meaningful for
             // scalar element types, and Zig 0.15 cannot `@memset` a non-scalar
             // element type at all. For a buffer of slices (a certificate chain
             // of borrowed DER) the secret lives in the pointed-to storage, not
             // in the headers this buffer owns, so a plain clear is correct.
             if (@typeInfo(T) == .int) {
-                std.crypto.secureZero(T, &self.buffer);
+                std.crypto.secureZero(T, written);
             } else {
-                @memset(&self.buffer, mem.zeroes(T));
+                @memset(written, mem.zeroes(T));
             }
             self.len = 0;
+            self.dirty = 0;
         }
     };
 }
@@ -191,13 +222,45 @@ test "appendAssumeCapacity" {
     try testing.expectEqual(12, buf.remainingCapacity());
 }
 
-test "secureZero clears full storage and length" {
+test "secureZero clears everything written, and the length" {
     var buf: ArrayBuffer(u8, 8) = .empty;
     try buf.appendSlice("secret");
     buf.secureZero();
 
     try testing.expectEqual(@as(usize, 0), buf.len);
-    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0, 0 }, &buf.buffer);
+    try testing.expectEqual(@as(usize, 0), buf.dirty);
+    // The written prefix is gone. The tail past it is deliberately not
+    // wiped — it never held anything, and on a 16 KiB fragment buffer
+    // wiping it anyway is what cost ~8% of handshake CPU.
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0 }, buf.buffer[0..6]);
+}
+
+test "secureZero clears a tail abandoned by clear, not just the live length" {
+    // The property that makes bounding the wipe safe: `clear` leaves the
+    // old bytes in place, so a short message following a long one must
+    // not leave the long one's tail recoverable.
+    var buf: ArrayBuffer(u8, 32) = .empty;
+    try buf.appendSlice("a-long-standing-secret-value");
+    buf.clear();
+    try buf.appendSlice("short");
+    buf.secureZero();
+
+    try testing.expectEqual(@as(usize, 0), buf.len);
+    for (buf.buffer[0..28]) |byte| {
+        try testing.expectEqual(@as(u8, 0), byte);
+    }
+}
+
+test "secureZero covers bytes exposed by resize" {
+    var buf: ArrayBuffer(u8, 16) = .empty;
+    buf.resize(12);
+    @memset(buf.slice(), 0x5a);
+    buf.clear();
+    buf.secureZero();
+
+    for (buf.buffer[0..12]) |byte| {
+        try testing.expectEqual(@as(u8, 0), byte);
+    }
 }
 
 test "append returns error on overflow" {
