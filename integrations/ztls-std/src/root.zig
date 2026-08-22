@@ -992,8 +992,17 @@ fn StreamImpl(comptime Hs: type, comptime role: Role, comptime config: Config) t
                     io.random(&random.data);
                     defer random.secureZero();
 
+                    // `KeyPairs.init` generates the P-256 half and can fail;
+                    // propagating that is the point of the change that made it
+                    // fallible instead of retrying forever. Not the peer's
+                    // doing, so `InternalError`. Bound here rather than inline
+                    // because a `catch` in the field would defeat the decl
+                    // literal's type inference.
+                    const keypairs = ztls.ClientHandshake.KeyPairs.init(client_keypair) catch
+                        return error.InternalError;
+
                     const hs: ztls.ClientHandshake = .init(.{
-                        .keypairs = .init(client_keypair),
+                        .keypairs = keypairs,
                         .host_name = options.host,
                         .now_sec = Io.Timestamp.now(io, .real).toSeconds(),
                         .random = random,
@@ -1056,8 +1065,17 @@ fn StreamImpl(comptime Hs: type, comptime role: Role, comptime config: Config) t
                     io.random(&random.data);
                     defer random.secureZero();
 
+                    // `KeyPairs.init` generates the P-256 half and can fail;
+                    // propagating that is the point of the change that made it
+                    // fallible instead of retrying forever. Not the peer's
+                    // doing, so `InternalError`. Bound here rather than inline
+                    // because a `catch` in the field would defeat the decl
+                    // literal's type inference.
+                    const keypairs = ztls.ServerHandshake.KeyPairs.init(server_keypair) catch
+                        return error.InternalError;
+
                     const hs: ztls.ServerHandshake = .init(.{
-                        .keypairs = .init(server_keypair),
+                        .keypairs = keypairs,
                         .random = random,
                         .alpn_protocols = options.alpn,
                     });
