@@ -63,6 +63,32 @@ pub fn build(b: *Build) void {
     const fuzz_mode =
         b.option(bool, "fuzz", "Enable fuzzing (uses the default test runner)") orelse false;
 
+    // Whether to ask pkg-config where libcrypto is.
+    //
+    // On by default, which is right when libcrypto comes from the system: that
+    // is how zoxy selects a static, target-ABI OpenSSL, and pkg-config hands
+    // back the library, its search path and its include path together.
+    //
+    // A consumer that *supplies* libcrypto itself has the opposite problem.
+    // zoxy-io/zrk builds BoringSSL with Zig and links it as an artifact, to
+    // keep cross-compiling from one runner — and pkg-config then injects the
+    // system OpenSSL's headers ahead of the ones the consumer added, so
+    // `openssl/base.h` resolves to BoringSSL while its neighbours resolve to
+    // OpenSSL and the translation dies on typedef collisions. It fails only on
+    // machines where pkg-config knows about OpenSSL, which is most developer
+    // laptops and few CI images — the worst distribution of failures to debug.
+    //
+    // `false` passes `-lcrypto` and nothing else, leaving the consumer's own
+    // library and include paths to resolve it.
+    const crypto_pkg_config = b.option(
+        bool,
+        "crypto-pkg-config",
+        "ask pkg-config for libcrypto (default true; false when the consumer supplies it)",
+    ) orelse true;
+    const crypto_link: std.Build.Module.LinkSystemLibraryOptions = .{
+        .use_pkg_config = if (crypto_pkg_config) .yes else .no,
+    };
+
     const build_options = b.addOptions();
     build_options.addOption(Backend, "crypto_backend", crypto_backend);
 
@@ -73,7 +99,44 @@ pub fn build(b: *Build) void {
     });
     mod.addOptions("build_options", build_options);
     mod.link_libc = true;
-    mod.linkSystemLibrary("crypto", .{});
+    mod.linkSystemLibrary("crypto", crypto_link);
+
+    // The `std.Io` integration, exposed from here so it can be consumed at all.
+    //
+    // `integrations/ztls-std` has its own `build.zig`, but a `build.zig.zon`
+    // dependency resolves to a repository's *root*, so no `zig fetch` can reach
+    // a subdirectory — and its in-tree `.path = "../.."` dep on the core makes
+    // it unbuildable standalone anyway. Its README tracks that under #79.
+    //
+    // Exposing it is six lines because the adapter imports exactly two things,
+    // `std` and `ztls`: it needs the core's module and nothing else, not the
+    // build options, not libc, not libcrypto, all of which reach it through
+    // `ztls`. A consumer asks for `dep.module("ztls_std")` beside
+    // `dep.module("ztls")`.
+    //
+    // This does not change what `integrations/ztls-std/build.zig` does; that
+    // one still builds the tests, the examples and the smoke binary against the
+    // same source. Two build files, one source of truth.
+    const std_mod = b.addModule("ztls_std", .{
+        .root_source_file = b.path("integrations/ztls-std/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "ztls", .module = mod }},
+    });
+    // Compiled here rather than only in the integration's own build, so that
+    // exposing it cannot silently stop working: a consumer's first sign would
+    // otherwise be a compile error inside a dependency.
+    //
+    // Note what this does *not* cover. Zig analyses function bodies lazily, so
+    // compiling a library module type-checks its declarations and little else:
+    // a core signature change that breaks a call inside `connect` passes this
+    // step and surfaces only when a consumer references it. That has happened.
+    // `just integrations-ci` builds the tests and examples, which do reference
+    // it, and remains the real gate. This one answers a narrower question: does
+    // the module the root build exposes still exist and still parse.
+    const std_mod_check = b.addLibrary(.{ .name = "ztls-std-check", .root_module = std_mod });
+    b.step("check-ztls-std", "Compile the std.Io integration as consumers get it")
+        .dependOn(&std_mod_check.step);
 
     const test_mod = b.createModule(.{
         .root_source_file = b.path("src/test.zig"),
@@ -82,7 +145,7 @@ pub fn build(b: *Build) void {
     });
     test_mod.addOptions("build_options", build_options);
     test_mod.link_libc = true;
-    test_mod.linkSystemLibrary("crypto", .{});
+    test_mod.linkSystemLibrary("crypto", crypto_link);
     const txtar_mod = if (b.lazyDependency("txtar", .{
         .target = target,
         .optimize = optimize,
@@ -107,7 +170,7 @@ pub fn build(b: *Build) void {
         .optimize = optimize,
     });
     c_mod.link_libc = true;
-    c_mod.linkSystemLibrary("crypto", .{});
+    c_mod.linkSystemLibrary("crypto", crypto_link);
 
     const c_ssl_mod = b.createModule(.{
         .root_source_file = b.path("bench/c_ssl.zig"),
@@ -116,7 +179,7 @@ pub fn build(b: *Build) void {
     });
     c_ssl_mod.link_libc = true;
     c_ssl_mod.linkSystemLibrary("ssl", .{});
-    c_ssl_mod.linkSystemLibrary("crypto", .{});
+    c_ssl_mod.linkSystemLibrary("crypto", crypto_link);
 
     const benchmark_dep = b.dependency("benchmark", .{
         .target = target,
