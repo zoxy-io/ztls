@@ -126,6 +126,14 @@ pub fn build(b: *Build) void {
     // Compiled here rather than only in the integration's own build, so that
     // exposing it cannot silently stop working: a consumer's first sign would
     // otherwise be a compile error inside a dependency.
+    //
+    // Note what this does *not* cover. Zig analyses function bodies lazily, so
+    // compiling a library module type-checks its declarations and little else —
+    // `connect` calling `KeyPairs.init` without `try` survived this step and
+    // surfaced only when a consumer referenced it. `just integrations-ci`
+    // builds the tests and examples, which do reference it, and remains the
+    // real gate. This one answers a narrower question: does the module the root
+    // build exposes still exist and still parse.
     const std_mod_check = b.addLibrary(.{ .name = "ztls-std-check", .root_module = std_mod });
     b.step("check-ztls-std", "Compile the std.Io integration as consumers get it")
         .dependOn(&std_mod_check.step);
