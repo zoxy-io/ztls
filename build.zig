@@ -63,6 +63,32 @@ pub fn build(b: *Build) void {
     const fuzz_mode =
         b.option(bool, "fuzz", "Enable fuzzing (uses the default test runner)") orelse false;
 
+    // Whether to ask pkg-config where libcrypto is.
+    //
+    // On by default, which is right when libcrypto comes from the system: that
+    // is how zoxy selects a static, target-ABI OpenSSL, and pkg-config hands
+    // back the library, its search path and its include path together.
+    //
+    // A consumer that *supplies* libcrypto itself has the opposite problem.
+    // zoxy-io/zrk builds BoringSSL with Zig and links it as an artifact, to
+    // keep cross-compiling from one runner — and pkg-config then injects the
+    // system OpenSSL's headers ahead of the ones the consumer added, so
+    // `openssl/base.h` resolves to BoringSSL while its neighbours resolve to
+    // OpenSSL and the translation dies on typedef collisions. It fails only on
+    // machines where pkg-config knows about OpenSSL, which is most developer
+    // laptops and few CI images — the worst distribution of failures to debug.
+    //
+    // `false` passes `-lcrypto` and nothing else, leaving the consumer's own
+    // library and include paths to resolve it.
+    const crypto_pkg_config = b.option(
+        bool,
+        "crypto-pkg-config",
+        "ask pkg-config for libcrypto (default true; false when the consumer supplies it)",
+    ) orelse true;
+    const crypto_link: std.Build.Module.LinkSystemLibraryOptions = .{
+        .use_pkg_config = if (crypto_pkg_config) .yes else .no,
+    };
+
     const build_options = b.addOptions();
     build_options.addOption(Backend, "crypto_backend", crypto_backend);
 
@@ -73,7 +99,7 @@ pub fn build(b: *Build) void {
     });
     mod.addOptions("build_options", build_options);
     mod.link_libc = true;
-    mod.linkSystemLibrary("crypto", .{});
+    mod.linkSystemLibrary("crypto", crypto_link);
 
     // The `std.Io` integration, exposed from here so it can be consumed at all.
     //
@@ -111,7 +137,7 @@ pub fn build(b: *Build) void {
     });
     test_mod.addOptions("build_options", build_options);
     test_mod.link_libc = true;
-    test_mod.linkSystemLibrary("crypto", .{});
+    test_mod.linkSystemLibrary("crypto", crypto_link);
     const txtar_mod = if (b.lazyDependency("txtar", .{
         .target = target,
         .optimize = optimize,
@@ -136,7 +162,7 @@ pub fn build(b: *Build) void {
         .optimize = optimize,
     });
     c_mod.link_libc = true;
-    c_mod.linkSystemLibrary("crypto", .{});
+    c_mod.linkSystemLibrary("crypto", crypto_link);
 
     const c_ssl_mod = b.createModule(.{
         .root_source_file = b.path("bench/c_ssl.zig"),
@@ -145,7 +171,7 @@ pub fn build(b: *Build) void {
     });
     c_ssl_mod.link_libc = true;
     c_ssl_mod.linkSystemLibrary("ssl", .{});
-    c_ssl_mod.linkSystemLibrary("crypto", .{});
+    c_ssl_mod.linkSystemLibrary("crypto", crypto_link);
 
     const benchmark_dep = b.dependency("benchmark", .{
         .target = target,
