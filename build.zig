@@ -75,6 +75,35 @@ pub fn build(b: *Build) void {
     mod.link_libc = true;
     mod.linkSystemLibrary("crypto", .{});
 
+    // The `std.Io` integration, exposed from here so it can be consumed at all.
+    //
+    // `integrations/ztls-std` has its own `build.zig`, but a `build.zig.zon`
+    // dependency resolves to a repository's *root*, so no `zig fetch` can reach
+    // a subdirectory — and its in-tree `.path = "../.."` dep on the core makes
+    // it unbuildable standalone anyway. Its README tracks that under #79.
+    //
+    // Exposing it is six lines because the adapter imports exactly two things,
+    // `std` and `ztls`: it needs the core's module and nothing else, not the
+    // build options, not libc, not libcrypto, all of which reach it through
+    // `ztls`. A consumer asks for `dep.module("ztls_std")` beside
+    // `dep.module("ztls")`.
+    //
+    // This does not change what `integrations/ztls-std/build.zig` does; that
+    // one still builds the tests, the examples and the smoke binary against the
+    // same source. Two build files, one source of truth.
+    const std_mod = b.addModule("ztls_std", .{
+        .root_source_file = b.path("integrations/ztls-std/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "ztls", .module = mod }},
+    });
+    // Compiled here rather than only in the integration's own build, so that
+    // exposing it cannot silently stop working: a consumer's first sign would
+    // otherwise be a compile error inside a dependency.
+    const std_mod_check = b.addLibrary(.{ .name = "ztls-std-check", .root_module = std_mod });
+    b.step("check-ztls-std", "Compile the std.Io integration as consumers get it")
+        .dependOn(&std_mod_check.step);
+
     const test_mod = b.createModule(.{
         .root_source_file = b.path("src/test.zig"),
         .target = target,
