@@ -29,5 +29,16 @@
         "build.zig.zon",
         "src",
         "tests/fixtures",
+        // The `std.Io` integration's source, because `build.zig` exposes it as
+        // the `ztls_std` module. Without this the module resolves to a file no
+        // consumer receives, and the first thing they see is
+        //
+        //     failed to check cache: '.../integrations/ztls-std/src/root.zig'
+        //     file_hash FileNotFound
+        //
+        // Only `src`: the integration's own build.zig, tests, examples and
+        // justfile stay out of the package, since a consumer builds the module
+        // through this build.zig and never invokes that one.
+        "integrations/ztls-std/src",
     },
 }
