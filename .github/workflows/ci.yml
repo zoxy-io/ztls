@@ -2,7 +2,17 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    # `main` here is upstream's audited snapshot and never moves, so until now
+    # every job in this file was unreachable: this repository has run zero
+    # workflows since it was forked. `zoxy-tls` is the branch that actually
+    # ships — zoxy-io/zoxy and zoxy-io/zrk both pin commits on it — and it was
+    # the only branch with no gate in front of it.
+    #
+    # That is not hypothetical. A stray `zig fetch --save` once wrote a local
+    # `/tmp` path into this repository's own `build.zig.zon`, a `git add -A`
+    # swept it in, and it merged: every consumer got `invalid URI:
+    # InvalidFormat` until it was reverted. `just ci` would have caught it.
+    branches: [main, zoxy-tls]
   pull_request:
 
 jobs:
